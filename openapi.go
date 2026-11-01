@@ -53,6 +53,9 @@ type Endpoint struct {
 	Responses   Responses
 	Security    []string
 	Deprecated  bool
+	// Extensions are operation-level specification extensions. Only keys
+	// that start with "x-" are emitted.
+	Extensions map[string]any
 }
 
 // Responses maps HTTP status codes to response definitions.
@@ -136,8 +139,10 @@ func (d *Docs) BuildSpec() *spec.OpenAPI {
 	if d.config.Info.License != nil {
 		info = info.WithLicense(d.config.Info.License.Name, d.config.Info.License.URL)
 	}
+	info.Extensions = copyExtensions(d.config.Info.Extensions)
 
 	openapi := spec.NewOpenAPI(info)
+	openapi.Extensions = copyExtensions(d.config.Extensions)
 
 	// Add servers
 	for _, srv := range d.config.Servers {
@@ -146,7 +151,19 @@ func (d *Docs) BuildSpec() *spec.OpenAPI {
 
 	// Add tags
 	for _, tag := range d.config.Tags {
-		openapi.AddTag(spec.Tag{Name: tag.Name, Description: tag.Description})
+		openapi.AddTag(spec.Tag{
+			Name:        tag.Name,
+			Description: tag.Description,
+			DisplayName: tag.DisplayName,
+			Extensions:  copyExtensions(tag.Extensions),
+		})
+	}
+
+	for _, g := range d.config.TagGroups {
+		openapi.TagGroups = append(openapi.TagGroups, spec.TagGroup{
+			Name: g.Name,
+			Tags: append([]string(nil), g.Tags...),
+		})
 	}
 
 	// One registry per build: named structs used in request and response
@@ -176,6 +193,10 @@ func (d *Docs) BuildSpec() *spec.OpenAPI {
 
 	// Add predefined security schemes if any endpoint uses security
 	d.addSecuritySchemes(openapi)
+
+	if d.config.PostBuild != nil {
+		d.config.PostBuild(openapi)
+	}
 
 	d.openapi = openapi
 	return openapi
@@ -537,7 +558,49 @@ func (d *Docs) buildOperation(ep Endpoint, reg *schema.Registry) *spec.Operation
 		op.WithSecurity(spec.SecurityRequirement{secName: {}})
 	}
 
+	op.Extensions = copyExtensions(ep.Extensions)
+
 	return op
+}
+
+// copyExtensions returns a copy of ext, so that the caller changing the map
+// (or nested map[string]any / []any values) after BuildSpec does not change
+// the cached spec. Other reference types nested inside are shared. A nil or
+// empty map yields nil.
+func copyExtensions(ext map[string]any) map[string]any {
+	if len(ext) == 0 {
+		return nil
+	}
+	return copyExtensionValue(ext).(map[string]any)
+}
+
+func copyExtensionValue(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		if v == nil {
+			return v
+		}
+		out := make(map[string]any, len(v))
+		for k, e := range v {
+			out[k] = copyExtensionValue(e)
+		}
+		return out
+	case []any:
+		if v == nil {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = copyExtensionValue(e)
+		}
+		return out
+	case []string:
+		if v == nil {
+			return v
+		}
+		return append(make([]string, 0, len(v)), v...)
+	}
+	return v
 }
 
 // buildParamsFromStruct extracts parameters from a struct using reflection

@@ -174,6 +174,50 @@ docs := openswag.New(openswag.Config{
 })
 ```
 
+## Tag Groups, Extensions and Post-Build Hook
+
+`Config.TagGroups` groups tags into sidebar sections (emitted as `x-tagGroups`),
+and `Tag.DisplayName` sets the label shown instead of the tag name (emitted as
+`x-displayName`); endpoints still reference tags by `Name`. Vendor extensions
+can be attached to the root (`Config.Extensions`), `Info.Extensions`,
+`Tag.Extensions` and `Endpoint.Extensions`. Only keys starting with `x-` are
+emitted, inline on the object; other keys are ignored. `TagGroups` and
+`DisplayName` take precedence over an `x-tagGroups` / `x-displayName` entry in
+the matching `Extensions` map.
+
+`Config.PostBuild` runs once on each freshly built spec, before it is cached
+and served, for anything the config cannot express. It runs while the docs
+lock is held, so it must not call methods on `docs`.
+
+```go
+docs := openswag.New(openswag.Config{
+    Info: openswag.Info{
+        Title:      "My API",
+        Version:    "1.0.0",
+        Extensions: map[string]any{"x-logo": map[string]any{"url": "/logo.png"}},
+    },
+    Tags: []openswag.Tag{
+        {Name: "users", DisplayName: "User accounts"},
+        {Name: "billing", DisplayName: "Billing"},
+    },
+    TagGroups: []openswag.TagGroup{
+        {Name: "Customers", Tags: []string{"users", "billing"}},
+    },
+    Extensions: map[string]any{"x-api-id": "my-api"},
+    PostBuild: func(s *spec.OpenAPI) { // import "github.com/gopackx/open-swag-go/pkg/spec"
+        s.Info.Summary = "Built " + time.Now().Format(time.DateOnly)
+    },
+})
+
+docs.Add(openswag.Endpoint{
+    Method:     "GET",
+    Path:       "/users",
+    Tags:       []string{"users"},
+    Responses:  openswag.Responses{200: openswag.Response("OK")},
+    Extensions: map[string]any{"x-internal": true},
+})
+```
+
 ## Authentication Schemes
 
 ```go

@@ -9,6 +9,8 @@ type Info struct {
 	Contact        *Contact `json:"contact,omitempty"`
 	License        *License `json:"license,omitempty"`
 	Summary        string   `json:"summary,omitempty"`
+	// Extensions are emitted inline as x-* keys; see MarshalJSON.
+	Extensions map[string]any `json:"-"`
 }
 
 // Contact represents contact information

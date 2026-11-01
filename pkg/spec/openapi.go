@@ -14,6 +14,10 @@ type OpenAPI struct {
 	Security     []SecurityRequirement `json:"security,omitempty"`
 	Tags         []Tag                 `json:"tags,omitempty"`
 	ExternalDocs *ExternalDocs         `json:"externalDocs,omitempty"`
+	// TagGroups is emitted as x-tagGroups; see MarshalJSON.
+	TagGroups []TagGroup `json:"-"`
+	// Extensions are emitted inline as x-* keys; see MarshalJSON.
+	Extensions map[string]any `json:"-"`
 }
 
 // SecurityRequirement represents a security requirement
@@ -30,6 +34,11 @@ type Tag struct {
 	Name         string        `json:"name"`
 	Description  string        `json:"description,omitempty"`
 	ExternalDocs *ExternalDocs `json:"externalDocs,omitempty"`
+	// DisplayName is the label shown in the docs UI instead of Name; it is
+	// emitted as x-displayName. See MarshalJSON.
+	DisplayName string `json:"-"`
+	// Extensions are emitted inline as x-* keys; see MarshalJSON.
+	Extensions map[string]any `json:"-"`
 }
 
 // NewOpenAPI creates a new OpenAPI specification

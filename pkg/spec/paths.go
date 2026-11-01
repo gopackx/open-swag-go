@@ -31,6 +31,8 @@ type Operation struct {
 	Deprecated   bool                  `json:"deprecated,omitempty"`
 	Security     []SecurityRequirement `json:"security,omitempty"`
 	Servers      []Server              `json:"servers,omitempty"`
+	// Extensions are emitted inline as x-* keys; see MarshalJSON.
+	Extensions map[string]any `json:"-"`
 }
 
 // Callback represents an OpenAPI callback

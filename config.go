@@ -15,6 +15,25 @@ type Config struct {
 	// components.schemas and referenced with $ref; set InlineSchemas to
 	// inline every struct at each use instead (the pre-components output).
 	InlineSchemas bool `json:"inlineSchemas,omitempty"`
+	// TagGroups groups tags into sidebar sections, emitted as the root-level
+	// x-tagGroups extension (rendered by Scalar). Each group lists tag names.
+	TagGroups []TagGroup `json:"tagGroups,omitempty"`
+	// Extensions are root-level specification extensions. Only keys that
+	// start with "x-" are emitted. A non-empty TagGroups replaces an
+	// "x-tagGroups" entry here.
+	Extensions map[string]any `json:"extensions,omitempty"`
+	// PostBuild, when set, is called with each freshly built spec before
+	// BuildSpec caches and returns it, so it runs once per build (again only
+	// after Add or AddAll invalidates the cache). Use it for changes the
+	// Config cannot express. It runs while the Docs lock is held, so it must
+	// not call methods on the Docs.
+	PostBuild func(*spec.OpenAPI) `json:"-"`
+}
+
+// TagGroup is a named group of tags, rendered as a sidebar section.
+type TagGroup struct {
+	Name string   `json:"name"`
+	Tags []string `json:"tags"`
 }
 
 // AuthConfig configures the security schemes exposed by the generated spec.
@@ -82,6 +101,9 @@ type Info struct {
 	TermsOfService string   `json:"termsOfService,omitempty"`
 	Contact        *Contact `json:"contact,omitempty"`
 	License        *License `json:"license,omitempty"`
+	// Extensions are info-level specification extensions. Only keys that
+	// start with "x-" are emitted.
+	Extensions map[string]any `json:"extensions,omitempty"`
 }
 
 // Contact represents contact information
@@ -107,6 +129,13 @@ type Server struct {
 type Tag struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	// DisplayName is the label shown in the docs UI instead of Name, emitted
+	// as x-displayName. Endpoints still reference the tag by Name.
+	DisplayName string `json:"displayName,omitempty"`
+	// Extensions are tag-level specification extensions. Only keys that
+	// start with "x-" are emitted. A non-empty DisplayName replaces an
+	// "x-displayName" entry here.
+	Extensions map[string]any `json:"extensions,omitempty"`
 }
 
 // UIConfig configures the documentation UI
