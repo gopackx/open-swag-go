@@ -2,7 +2,7 @@
 
 ---
 name: open-swag-go
-description: Use this skill when integrating gopackx/open-swag-go (a Go library that generates an OpenAPI 3.x spec from struct-tagged endpoint definitions and serves a Scalar-powered docs UI) into a Go project. Triggers include any of these in a Go context — adding "OpenAPI docs" / "Swagger UI" / "API documentation" / "interactive API explorer" to a Go service; defining endpoints with decorator-style co-located doc structs; generating schemas from existing DTO/request/response structs (json/form/swagger/validate/binding tags); mounting docs on net/http, Chi, Gin, Echo, or Fiber; configuring auth schemes (Bearer JWT, API key, basic, cookie, OAuth2) for the spec and try-it console; exporting openapi.json to feed openapi-typescript / openapi-fetch / orval frontends; detecting breaking changes between two spec versions. Use also for upgrading an existing open-swag-go deployment between versions (v1.1.x → v1.2.0 has one renamed type; v1.2.0 → v1.3.0 removes unused packages and changes the spec output, see "Common pitfalls"). Do NOT use for: hand-writing OpenAPI YAML, swag/swaggo (a different annotation-comment library), non-Go projects, or runtime request validation (this library generates docs, not middleware).
+description: Use this skill when integrating gopackx/open-swag-go (a Go library that generates an OpenAPI 3.x spec from struct-tagged endpoint definitions and serves a Scalar-powered docs UI) into a Go project. Triggers include any of these in a Go context — adding "OpenAPI docs" / "Swagger UI" / "API documentation" / "interactive API explorer" to a Go service; defining endpoints with decorator-style co-located doc structs; generating schemas from existing DTO/request/response structs (json/form/swagger/validate/binding tags); mounting docs on net/http, Chi, Gin, Echo, or Fiber; configuring auth schemes (Bearer JWT, API key, basic, cookie, OAuth2) for the spec and try-it console; exporting openapi.json to feed openapi-typescript / openapi-fetch / orval frontends; detecting breaking changes between two spec versions. Use also for upgrading an existing open-swag-go deployment between versions (v1.1.x → v1.2.0 has one renamed type; v1.2.0 → v1.3.0 removes unused packages and changes the spec output, v1.4.0 → v1.5.0 changes the spec output and what the version differ reports, see "Common pitfalls"). Do NOT use for: hand-writing OpenAPI YAML, swag/swaggo (a different annotation-comment library), non-Go projects, or runtime request validation (this library generates docs, not middleware).
 ---
 
 `github.com/gopackx/open-swag-go` turns Go struct definitions into an OpenAPI 3.x spec and serves a Scalar-powered interactive docs UI. The core code imports only the standard library, but the module currently requires gin, chi, echo and fiber in `go.mod` (used by the adapter subpackages), so `go get` pulls them into your module graph; framework adapters are opt-in subpackages.
@@ -33,10 +33,10 @@ Confirm fit before suggesting it:
 
 ## Step 1 — Install
 
-Pin to `v1.3.0` or later. v1.3.0 emits named structs as `components.schemas` `$ref`s, writes nullable fields as OpenAPI 3.1 type arrays, generates `operationId`s, adds `Docs.Validate()`, and removes the never-used `pkg/auth` and `pkg/tryit` packages. Releases before v1.2.0 also have four bugs that produce wrong specs at runtime (self-referential struct stack overflow, ignored `RequestBody.ContentType`, silent `http-bearer` fallback for unknown security schemes, dormant `BreakingTypeChanged` in version diff). See "Common pitfalls" for details.
+Pin to `v1.5.0` or later. v1.5.0 fixes wrong specs and the Fiber redirect loop (see pitfall 16) and makes the version differ stricter. v1.4.0 adds tag groups, `x-*` extensions and `Config.PostBuild`. v1.3.0 emits named structs as `components.schemas` `$ref`s, writes nullable fields as OpenAPI 3.1 type arrays, generates `operationId`s, adds `Docs.Validate()`, and removes the never-used `pkg/auth` and `pkg/tryit` packages. Releases before v1.2.0 also have four bugs that produce wrong specs at runtime (self-referential struct stack overflow, ignored `RequestBody.ContentType`, silent `http-bearer` fallback for unknown security schemes, dormant `BreakingTypeChanged` in version diff). See "Common pitfalls" for details.
 
 ```bash
-go get github.com/gopackx/open-swag-go@v1.3.0
+go get github.com/gopackx/open-swag-go@v1.5.0
 ```
 
 No separate adapter install is needed — the framework adapters live in subpackages of the same module (`/adapters/chi`, `/adapters/gin`, `/adapters/echo`, `/adapters/fiber`, `/adapters/nethttp`) and come along automatically.
@@ -85,7 +85,7 @@ docs := openswag.New(cfg)
 
 Common mistakes here:
 
-- **Forgetting `Auth.Schemes` when endpoints reference a custom scheme name.** v1.2.0 stopped silently coercing unknown scheme names to `http-bearer`. If you write `Security: []string{"myCustomScheme"}` you must also register `myCustomScheme` in `Config.Auth.Schemes`, otherwise it's omitted from `components.securitySchemes` (after v1.4.0, `docs.Validate()` reports it). Predefined `SecurityBearerAuth` / `SecurityBasicAuth` / `SecurityApiKey` / `SecurityApiKeyQuery` / `SecurityCookieAuth` / `SecurityOAuth2` constants still auto-register their built-in schemes.
+- **Forgetting `Auth.Schemes` when endpoints reference a custom scheme name.** v1.2.0 stopped silently coercing unknown scheme names to `http-bearer`. If you write `Security: []string{"myCustomScheme"}` you must also register `myCustomScheme` in `Config.Auth.Schemes`, otherwise it's omitted from `components.securitySchemes` (since v1.5.0, `docs.Validate()` reports it). Predefined `SecurityBearerAuth` / `SecurityBasicAuth` / `SecurityApiKey` / `SecurityApiKeyQuery` / `SecurityCookieAuth` / `SecurityOAuth2` constants still auto-register their built-in schemes.
 - **Setting `UI.Theme` to an unknown string** — silently falls back to `purple`. Stick to the documented values.
 - **Putting docs auth on `Auth`** — that's for the API's security schemes. To password-protect the docs UI itself, use `DocsAuth` (basic auth or `?key=` query param).
 
@@ -356,7 +356,7 @@ These are the issues real users hit on the first integration:
     first and `HEAD`/`OPTIONS` produced an empty path item. Call
     `docs.Validate()` once after `AddAll` and treat an error as fatal: it
     reports duplicate method+path pairs, unsupported methods, colliding
-    `operationId`s and (after v1.4.0) unknown `Security` names.
+    `operationId`s and (v1.5.0+) unknown `Security` names.
 
 13. **`operationId` is generated; orval needs it.** Each operation gets
     `method + path` in lowerCamelCase (`GET /users/{id}` →
