@@ -118,8 +118,8 @@ var Endpoints = []openswag.Endpoint{CreateUserDoc}
 ```
 
 Then register, and validate once at startup so duplicate routes, unsupported
-HTTP methods and colliding `operationId`s fail fast instead of silently
-producing a wrong spec:
+HTTP methods, colliding `operationId`s and unknown `Security` names fail fast
+instead of silently producing a wrong spec:
 
 ```go
 docs.AddAll(handlers.Endpoints...)
@@ -129,8 +129,10 @@ if err := docs.Validate(); err != nil {
 ```
 
 Paths may be written in OpenAPI style (`/users/{id}`) or router style
-(`/users/:id`, `/files/*path`); router-style segments are normalised to
-`{name}` in the generated spec.
+(`/users/:id`, `/files/*path`, `/files/{path...}`); router-style segments are
+normalised to `{name}` in the generated spec. An unnamed `*` becomes
+`{wildcard}`; describe it with `PathParam("*", ...)` or
+`PathParam("wildcard", ...)`.
 
 Every operation gets an `operationId`. By default it is derived from the method
 and path (`GET /users/{id}` becomes `getUsersById`), which is what
@@ -234,6 +236,11 @@ openswag.BasicAuth("basicAuth")
 openswag.CookieAuth("sessionAuth", "session_id")
 ```
 
+An endpoint that lists several names, such as
+`Security: []string{"bearerAuth", "sessionAuth"}`, accepts any one of them.
+`Validate` reports a name that is neither predefined (`openswag.SecurityBearerAuth`,
+...), nor in `Auth.Schemes`, nor added to the spec by `Config.PostBuild`.
+
 ## Parameters
 
 ```go
@@ -290,6 +297,8 @@ Validator rules are mapped onto JSON Schema constraints:
 | `oneof=a b c` | `enum` | `enum` (typed) | - |
 | `min=N` / `gte=N` | `minLength` | `minimum` | `minItems` |
 | `max=N` / `lte=N` | `maxLength` | `maximum` | `maxItems` |
+| `gt=N` | `minLength` (N+1) | `exclusiveMinimum` | `minItems` (N+1) |
+| `lt=N` | `maxLength` (N-1) | `exclusiveMaximum` | `maxItems` (N-1) |
 | `len=N` | both | - | both |
 | `email`, `uuid`, `url`, `ipv4`, `ipv6`, `hostname` | `format` | - | - |
 | `dive,<rules>` | - | - | rules apply to `items` |
@@ -300,7 +309,16 @@ Only a bare `required` marks a field required; conditional rules such as
 Pointer fields are nullable. Because the spec is OpenAPI 3.1, this is emitted
 as a type array, so `Name *string` becomes `"type": ["string", "null"]` and
 openapi-typescript generates `string | null`. Query and path parameters built
-from a struct treat a pointer as "optional" instead.
+from a struct treat a pointer as "optional" instead, and flatten embedded
+structs into one parameter per field.
+
+Special types:
+- `time.Time` is a `date-time` string.
+- `time.Duration` in a body is an `int64` integer (nanoseconds, as
+  `encoding/json` writes it); an `example:"90s"` tag is converted. As a query
+  or path parameter it is a `duration` string.
+- `*multipart.FileHeader` is a `binary` string, for file uploads with
+  `FormBody`.
 
 ## Schema components
 

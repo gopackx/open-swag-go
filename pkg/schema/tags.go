@@ -5,13 +5,14 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ParseFieldTags parses struct field tags into schema
 func ParseFieldTags(field reflect.StructField, schema *Schema) {
 	// Parse example tag with proper type coercion
 	if example := field.Tag.Get("example"); example != "" {
-		schema.Example = ConvertExampleToType(example, field.Type)
+		schema.Example = convertValue(example, field.Type, schema)
 	}
 
 	// Parse description tag
@@ -140,12 +141,16 @@ func boundKind(t reflect.Type) string {
 }
 
 // setLowerBound applies a lower bound. For lengths and item counts, which are
-// integers, an exclusive bound (gt) is expressed exactly as v+1. For numbers,
-// an exclusive bound is approximated by the inclusive Minimum.
+// integers, an exclusive bound (gt) is expressed exactly as v+1. For numbers
+// it becomes ExclusiveMinimum.
 func setLowerBound(schema *Schema, t reflect.Type, v float64, exclusiveStep int) {
 	switch boundKind(t) {
 	case "number":
-		schema.Minimum = &v
+		if exclusiveStep != 0 {
+			schema.ExclusiveMinimum = &v
+		} else {
+			schema.Minimum = &v
+		}
 	case "length":
 		n := int(v) + exclusiveStep
 		schema.MinLength = &n
@@ -159,7 +164,11 @@ func setLowerBound(schema *Schema, t reflect.Type, v float64, exclusiveStep int)
 func setUpperBound(schema *Schema, t reflect.Type, v float64, exclusiveStep int) {
 	switch boundKind(t) {
 	case "number":
-		schema.Maximum = &v
+		if exclusiveStep != 0 {
+			schema.ExclusiveMaximum = &v
+		} else {
+			schema.Maximum = &v
+		}
 	case "length":
 		n := int(v) - exclusiveStep
 		schema.MaxLength = &n
@@ -211,7 +220,7 @@ func setEnum(schema *Schema, values []string, t reflect.Type) {
 	}
 	enum := make([]interface{}, 0, len(values)+1)
 	for _, v := range values {
-		enum = append(enum, ConvertExampleToType(v, t))
+		enum = append(enum, convertValue(v, t, schema))
 	}
 	if schema.Nullable {
 		enum = append(enum, nil)
@@ -240,6 +249,17 @@ func parseSwaggerTag(tag string, schema *Schema) {
 			}
 		}
 	}
+}
+
+// convertValue is ConvertExampleToType, except that a time.Duration value
+// written as "1m30s" becomes nanoseconds when the schema is an integer.
+func convertValue(value string, t reflect.Type, schema *Schema) interface{} {
+	if schema.Type == "integer" && derefType(t) == reflect.TypeOf(time.Duration(0)) {
+		if d, err := time.ParseDuration(value); err == nil {
+			return int64(d)
+		}
+	}
+	return ConvertExampleToType(value, t)
 }
 
 // ConvertExampleToType converts a string example value to the appropriate Go type

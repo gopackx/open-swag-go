@@ -278,7 +278,10 @@ func TestParseFieldTags_Validator(t *testing.T) {
 		t.Error("int field must not get minLength")
 	}
 	assertFloat(t, "score.minimum", p["score"].Minimum, 0)
-	assertFloat(t, "score.maximum", p["score"].Maximum, 100)
+	assertFloat(t, "score.exclusiveMaximum", p["score"].ExclusiveMaximum, 100)
+	if p["score"].Maximum != nil {
+		t.Error("lt must not also set maximum")
+	}
 
 	assertInt(t, "username.minLength", p["username"].MinLength, 3)
 	assertInt(t, "username.maxLength", p["username"].MaxLength, 20)

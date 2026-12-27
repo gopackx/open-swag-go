@@ -85,7 +85,7 @@ docs := openswag.New(cfg)
 
 Common mistakes here:
 
-- **Forgetting `Auth.Schemes` when endpoints reference a custom scheme name.** v1.2.0 stopped silently coercing unknown scheme names to `http-bearer`. If you write `Security: []string{"myCustomScheme"}` you must also register `myCustomScheme` in `Config.Auth.Schemes`, otherwise it's omitted from `components.securitySchemes`. Predefined `SecurityBearerAuth` / `SecurityBasicAuth` / `SecurityApiKey` / `SecurityApiKeyQuery` / `SecurityCookieAuth` / `SecurityOAuth2` constants still auto-register their built-in schemes.
+- **Forgetting `Auth.Schemes` when endpoints reference a custom scheme name.** v1.2.0 stopped silently coercing unknown scheme names to `http-bearer`. If you write `Security: []string{"myCustomScheme"}` you must also register `myCustomScheme` in `Config.Auth.Schemes`, otherwise it's omitted from `components.securitySchemes` (after v1.4.0, `docs.Validate()` reports it). Predefined `SecurityBearerAuth` / `SecurityBasicAuth` / `SecurityApiKey` / `SecurityApiKeyQuery` / `SecurityCookieAuth` / `SecurityOAuth2` constants still auto-register their built-in schemes.
 - **Setting `UI.Theme` to an unknown string** — silently falls back to `purple`. Stick to the documented values.
 - **Putting docs auth on `Auth`** — that's for the API's security schemes. To password-protect the docs UI itself, use `DocsAuth` (basic auth or `?key=` query param).
 
@@ -347,15 +347,16 @@ These are the issues real users hit on the first integration:
 11. **`docs.BuildSpec()` cached.** Calling `Add`/`AddAll` invalidates
     the cache, but if you mutate `openapi.Components` directly after
     `BuildSpec()` and then add another endpoint, your mutations are
-    lost on the rebuild. Prefer `Config.Auth.Schemes` over post-build
-    `openapi.AddSecurityScheme(...)`.
+    lost on the rebuild. Prefer `Config.Auth.Schemes`, or make the change
+    in `Config.PostBuild` (v1.4.0+), which runs on every build. The hook
+    must not call methods on the `Docs`: it would deadlock.
 
 12. **Silent duplicate routes / unknown methods (fixed after v1.2.0).**
     `Add` never fails. A second `GET /users/{id}` used to overwrite the
     first and `HEAD`/`OPTIONS` produced an empty path item. Call
     `docs.Validate()` once after `AddAll` and treat an error as fatal: it
-    reports duplicate method+path pairs, unsupported methods and
-    colliding `operationId`s.
+    reports duplicate method+path pairs, unsupported methods, colliding
+    `operationId`s and (after v1.4.0) unknown `Security` names.
 
 13. **`operationId` is generated; orval needs it.** Each operation gets
     `method + path` in lowerCamelCase (`GET /users/{id}` →
@@ -374,6 +375,15 @@ These are the issues real users hit on the first integration:
     from different packages: the first keeps `User`, the next becomes `modelUser`.
     `*User` is `{"oneOf":[{"$ref":"..."},{"type":"null"}]}`; only `description` is kept
     beside a `$ref`. `Config{InlineSchemas: true}` restores full inlining.
+
+16. **Bugs in v1.4.0 and earlier.** On Fiber, `Mount` redirects `/docs/` to
+    itself unless `fiber.Config{StrictRouting: true}` is set. An endpoint with
+    several `Security` names keeps only the last one (listing several means any
+    one is enough). `time.Duration` body fields are described as strings
+    although `encoding/json` writes integer nanoseconds, and
+    `*multipart.FileHeader` as an object instead of a `binary` string. The
+    version differ misses parameters and bodies that become required, and all
+    response schema changes.
 
 ---
 

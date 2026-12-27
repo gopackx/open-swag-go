@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/gopackx/open-swag-go/pkg/schema"
@@ -37,8 +38,8 @@ type Docs struct {
 type Endpoint struct {
 	Method string
 	// Path may use OpenAPI style (/users/{id}) or router style (/users/:id,
-	// /files/*path); router-style segments are normalised to {name} in the
-	// generated spec.
+	// /files/*path, /files/{path...}); router-style segments are normalised
+	// to {name} in the generated spec, and an unnamed "*" to {wildcard}.
 	Path string
 	// OperationID overrides the generated operationId. When empty, one is
 	// derived from the method and path, e.g. GET /users/{id} -> getUsersById.
@@ -51,8 +52,10 @@ type Endpoint struct {
 	PathParams  interface{} // Struct with path parameters
 	RequestBody *RequestBody
 	Responses   Responses
-	Security    []string
-	Deprecated  bool
+	// Security lists security scheme names. Satisfying any one of them is
+	// enough.
+	Security   []string
+	Deprecated bool
 	// Extensions are operation-level specification extensions. Only keys
 	// that start with "x-" are emitted.
 	Extensions map[string]any
@@ -126,7 +129,8 @@ func (d *Docs) BuildSpec() *spec.OpenAPI {
 	}
 
 	info := spec.NewInfo(d.config.Info.Title, d.config.Info.Version).
-		WithDescription(d.config.Info.Description)
+		WithDescription(d.config.Info.Description).
+		WithTermsOfService(d.config.Info.TermsOfService)
 
 	if d.config.Info.Contact != nil {
 		info = info.WithContact(
@@ -207,9 +211,10 @@ func (d *Docs) BuildSpec() *spec.OpenAPI {
 //  2. The predefined constants (SecurityBearerAuth, SecurityBasicAuth, etc.)
 //     when an endpoint references them by name.
 //
-// Unknown names that are neither registered nor predefined are skipped — we no
-// longer silently materialise them as http-bearer. This keeps the spec honest:
-// the generated client will see exactly the schemes the user configured.
+// Unknown names that are neither registered nor predefined are skipped (and
+// reported by Validate) — we no longer silently materialise them as
+// http-bearer. This keeps the spec honest: the generated client will see
+// exactly the schemes the user configured.
 func (d *Docs) addSecuritySchemes(openapi *spec.OpenAPI) {
 	usedSchemes := make(map[string]bool)
 	for _, ep := range d.endpoints {
@@ -363,10 +368,16 @@ func (d *Docs) addEndpointToSpec(openapi *spec.OpenAPI, ep Endpoint, reg *schema
 //   - every endpoint whose method is not an OpenAPI method (GET, POST, PUT,
 //     PATCH, DELETE, HEAD, OPTIONS, TRACE);
 //   - every operationId (explicit or generated) used by more than one
-//     operation, since OpenAPI requires operationIds to be unique.
+//     operation, since OpenAPI requires operationIds to be unique;
+//   - every Endpoint.Security name that is neither predefined nor registered
+//     in Config.Auth.Schemes nor added to the spec by Config.PostBuild.
 //
 // It returns nil when all definitions are valid. Call it once at startup.
+// When Config.PostBuild is set and a security name is otherwise unknown,
+// Validate builds the spec, which runs PostBuild.
 func (d *Docs) Validate() error {
+	unknownSchemes := d.unknownSecuritySchemes()
+
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -381,6 +392,12 @@ func (d *Docs) Validate() error {
 		if !supportedMethods[method] {
 			errs = append(errs, fmt.Errorf("openswag: endpoint #%d %q %s: unsupported HTTP method", i, ep.Method, path))
 			continue
+		}
+
+		for _, name := range ep.Security {
+			if unknownSchemes[name] {
+				errs = append(errs, fmt.Errorf("openswag: endpoint #%d %s %s: unknown security scheme %q; register it in Config.Auth.Schemes", i, method, path, name))
+			}
 		}
 
 		key := method + " " + path
@@ -404,22 +421,112 @@ func (d *Docs) Validate() error {
 	return errors.Join(errs...)
 }
 
-// normalizePath converts router-style path parameters to OpenAPI style:
-// "/users/:id" -> "/users/{id}", "/files/*path" -> "/files/{path}", and drops
-// chi-style regex constraints: "/users/{id:[0-9]+}" -> "/users/{id}".
-func normalizePath(path string) string {
-	parts := strings.Split(path, "/")
-	for i, part := range parts {
-		switch {
-		case len(part) > 1 && (part[0] == ':' || part[0] == '*'):
-			parts[i] = "{" + part[1:] + "}"
-		case strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}"):
-			if name, _, found := strings.Cut(part[1:len(part)-1], ":"); found {
-				parts[i] = "{" + name + "}"
+// unknownSecuritySchemes returns the names used in Endpoint.Security that have
+// no definition in the generated spec.
+func (d *Docs) unknownSecuritySchemes() map[string]bool {
+	unknown := make(map[string]bool)
+
+	d.mu.RLock()
+	for _, ep := range d.endpoints {
+		for _, name := range ep.Security {
+			if name == "" || predefinedScheme(name) == nil {
+				unknown[name] = true
 			}
 		}
 	}
-	return strings.Join(parts, "/")
+	for _, s := range d.config.Auth.Schemes {
+		if s.Name != "" {
+			delete(unknown, s.Name)
+		}
+	}
+	d.mu.RUnlock()
+
+	// PostBuild may define schemes AuthScheme cannot express (OpenID Connect,
+	// custom OAuth2 flows); only the built spec tells.
+	if len(unknown) > 0 && d.config.PostBuild != nil {
+		if c := d.BuildSpec().Components; c != nil {
+			for name := range c.SecuritySchemes {
+				delete(unknown, name)
+			}
+		}
+	}
+	return unknown
+}
+
+// wildcardParam names the parameter for an unnamed "*" path segment.
+const wildcardParam = "wildcard"
+
+// normalizePath converts router-style path parameters to OpenAPI style:
+//   - "/users/:id" -> "/users/{id}", "/files/*path" -> "/files/{path}";
+//   - "/files/*" -> "/files/{wildcard}" (then {wildcard2}, ...);
+//   - chi regex constraints: "/users/{id:[0-9]+}" -> "/users/{id}";
+//   - net/http patterns: "/files/{path...}" -> "/files/{path}", and the
+//     end-of-path marker "/posts/{$}" -> "/posts/".
+func normalizePath(path string) string {
+	var b strings.Builder
+	wildcards := 0
+	for i := 0; i < len(path); {
+		if i == 0 || path[i-1] == '/' {
+			segment, _, _ := strings.Cut(path[i:], "/")
+			if segment == "*" {
+				wildcards++
+				name := wildcardParam
+				if wildcards > 1 {
+					name += strconv.Itoa(wildcards)
+				}
+				b.WriteString("{" + name + "}")
+				i += len(segment)
+				continue
+			}
+			if len(segment) > 1 && (segment[0] == ':' || segment[0] == '*') {
+				b.WriteString("{" + segment[1:] + "}")
+				i += len(segment)
+				continue
+			}
+		}
+		if end := closingBrace(path, i); end > 0 {
+			name, _, _ := strings.Cut(path[i+1:end], ":")
+			if name != "$" {
+				b.WriteString("{" + strings.TrimSuffix(name, "...") + "}")
+			}
+			i = end + 1
+			continue
+		}
+		b.WriteByte(path[i])
+		i++
+	}
+	return b.String()
+}
+
+// closingBrace returns the index of the brace closing the one at path[i], or
+// -1 if path[i] is not an opening brace or is never closed. Braces nest in
+// regex constraints such as {year:[0-9]{4}}.
+func closingBrace(path string, i int) int {
+	if path[i] != '{' {
+		return -1
+	}
+	depth := 0
+	for j := i; j < len(path); j++ {
+		switch path[j] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return -1
+}
+
+// normalizePathParamName maps a path parameter documented under the router's
+// wildcard name ("*" or "path...") to the name normalizePath gives it.
+func normalizePathParamName(name string) string {
+	if name == "*" {
+		return wildcardParam
+	}
+	return strings.TrimSuffix(name, "...")
 }
 
 // generateOperationID derives a lowerCamelCase operationId from a method and
@@ -470,7 +577,11 @@ func (d *Docs) buildOperation(ep Endpoint, reg *schema.Registry) *spec.Operation
 
 	// Build explicit parameters
 	for _, param := range ep.Parameters {
-		p := spec.NewParameter(param.Name, param.In).
+		name := param.Name
+		if param.In == "path" {
+			name = normalizePathParamName(name)
+		}
+		p := spec.NewParameter(name, param.In).
 			WithDescription(param.Description).
 			SetRequired(param.Required)
 
@@ -498,16 +609,17 @@ func (d *Docs) buildOperation(ep Endpoint, reg *schema.Registry) *spec.Operation
 	if ep.PathParams != nil {
 		params := d.buildParamsFromStruct(ep.PathParams, "path")
 		for _, p := range params {
+			p.Name = normalizePathParamName(p.Name)
 			p.SetRequired(true) // Path params are always required
 			op.AddParameter(p)
 		}
 	}
 
-	// Auto-extract path params from path like /users/:id or /users/{id}
+	// Auto-extract path params from the normalised path
 	pathParams := extractPathParams(ep.Path)
 	for _, paramName := range pathParams {
 		// Skip if already defined
-		if !hasParam(op.Parameters, paramName) {
+		if !hasParam(op.Parameters, paramName, "path") {
 			p := spec.NewParameter(paramName, "path").
 				SetRequired(true).
 				WithSchema(spec.NewSchema("string"))
@@ -553,10 +665,12 @@ func (d *Docs) buildOperation(ep Endpoint, reg *schema.Registry) *spec.Operation
 		op.AddResponse(intToString(code), r)
 	}
 
-	// Build security
+	// Build security: one requirement per name, so any one of them suffices
+	var security []spec.SecurityRequirement
 	for _, secName := range ep.Security {
-		op.WithSecurity(spec.SecurityRequirement{secName: {}})
+		security = append(security, spec.SecurityRequirement{secName: {}})
 	}
+	op.WithSecurity(security...)
 
 	op.Extensions = copyExtensions(ep.Extensions)
 
@@ -605,11 +719,9 @@ func copyExtensionValue(v any) any {
 
 // buildParamsFromStruct extracts parameters from a struct using reflection
 func (d *Docs) buildParamsFromStruct(v interface{}, location string) []*spec.Parameter {
-	var params []*spec.Parameter
-
 	t := reflect.TypeOf(v)
 	if t == nil {
-		return params
+		return nil
 	}
 
 	if t.Kind() == reflect.Ptr {
@@ -617,49 +729,58 @@ func (d *Docs) buildParamsFromStruct(v interface{}, location string) []*spec.Par
 	}
 
 	if t.Kind() != reflect.Struct {
-		return params
+		return nil
 	}
+
+	return structParams(t, location, map[reflect.Type]bool{})
+}
+
+// structParams returns the parameters for t's fields in declaration order.
+// Embedded structs are flattened as in pkg/schema: a field declared directly
+// on t wins over a promoted one with the same name. visiting holds the structs
+// being flattened, so that one embedding itself does not recurse forever.
+func structParams(t reflect.Type, location string, visiting map[reflect.Type]bool) []*spec.Parameter {
+	if visiting[t] {
+		return nil
+	}
+	visiting[t] = true
+	defer delete(visiting, t)
+
+	var params []*spec.Parameter
+	direct := make(map[string]bool)
+	promoted := make(map[*spec.Parameter]bool)
 
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-
-		if !field.IsExported() {
-			continue
-		}
-
-		// Get parameter name from tags — prefer location-specific tag first
-		var name string
-		switch location {
-		case "query":
-			name = field.Tag.Get("query")
-			if name == "" {
-				name = field.Tag.Get("form")
-			}
-		case "path":
-			name = field.Tag.Get("path")
-			if name == "" {
-				name = field.Tag.Get("param")
-			}
-		default:
-			name = field.Tag.Get("form")
-			if name == "" {
-				name = field.Tag.Get("query")
-			}
-		}
-		if name == "" {
-			name = field.Tag.Get("param")
-		}
-		if name == "" {
-			name = field.Tag.Get("json")
-		}
-		if name == "" {
-			name = strings.ToLower(field.Name)
-		}
-		name = strings.Split(name, ",")[0]
+		name := paramName(field, location)
 
 		if name == "-" {
 			continue
 		}
+
+		if field.Anonymous && name == "" {
+			ft := field.Type
+			if ft.Kind() == reflect.Ptr {
+				ft = ft.Elem()
+			}
+			// Structs with a scalar schema, such as time.Time, are ordinary
+			// parameters.
+			if ft.Kind() == reflect.Struct && schema.FromReflectType(ft).Type == "object" {
+				for _, p := range structParams(ft, location, visiting) {
+					promoted[p] = true
+					params = append(params, p)
+				}
+				continue
+			}
+		}
+
+		if !field.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = strings.ToLower(field.Name)
+		}
+		direct[name] = true
 
 		// Build schema from field type, then apply the same tag rules used
 		// for body schemas (description, format, example, swagger tag,
@@ -668,6 +789,7 @@ func (d *Docs) buildParamsFromStruct(v interface{}, location string) []*spec.Par
 		// A pointer here means "optional", not "may be null": a query or path
 		// parameter cannot carry a JSON null.
 		fieldSchema.Nullable = false
+		restoreDurationText(field.Type, fieldSchema)
 		schema.ParseFieldTags(field, fieldSchema)
 
 		// Description and example live on the parameter object rather than
@@ -692,29 +814,75 @@ func (d *Docs) buildParamsFromStruct(v interface{}, location string) []*spec.Par
 		params = append(params, p)
 	}
 
-	return params
+	// Drop promoted parameters that are shadowed by a direct field or by an
+	// earlier embedded struct.
+	kept := params[:0]
+	seen := make(map[string]bool)
+	for _, p := range params {
+		if promoted[p] {
+			if direct[p.Name] || seen[p.Name] {
+				continue
+			}
+			seen[p.Name] = true
+		}
+		kept = append(kept, p)
+	}
+	return kept
 }
 
-// extractPathParams extracts parameter names from path like /users/:id or /users/{id}
-func extractPathParams(path string) []string {
-	var params []string
-	parts := strings.Split(path, "/")
-
-	for _, part := range parts {
-		if strings.HasPrefix(part, ":") {
-			params = append(params, strings.TrimPrefix(part, ":"))
-		} else if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
-			params = append(params, strings.Trim(part, "{}"))
+// paramName returns the parameter name from field's tags, or "" if no tag
+// names it. The location-specific tag is preferred.
+func paramName(field reflect.StructField, location string) string {
+	var tags []string
+	switch location {
+	case "query":
+		tags = []string{"query", "form", "param", "json"}
+	case "path":
+		tags = []string{"path", "param", "json"}
+	default:
+		tags = []string{"form", "query", "param", "json"}
+	}
+	for _, tag := range tags {
+		// Options come after the name: `json:",omitempty"` names nothing.
+		if name, _, _ := strings.Cut(field.Tag.Get(tag), ","); name != "" {
+			return name
 		}
 	}
+	return ""
+}
 
+// restoreDurationText describes time.Duration parameters (or slices of them)
+// as text. Only JSON bodies carry nanoseconds; in a URL, decoders such as
+// Gin's read "1m30s".
+func restoreDurationText(t reflect.Type, s *schema.Schema) {
+	for t.Kind() == reflect.Ptr || t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		if t.Kind() != reflect.Ptr && s.Items != nil {
+			s = s.Items
+		}
+		t = t.Elem()
+	}
+	if t == reflect.TypeOf(time.Duration(0)) {
+		s.Type, s.Format, s.Description = "string", "duration", ""
+	}
+}
+
+// extractPathParams extracts the {name} parameters from a normalised path
+func extractPathParams(path string) []string {
+	var params []string
+	for i := 0; i < len(path); i++ {
+		if end := closingBrace(path, i); end > 0 {
+			params = append(params, path[i+1:end])
+			i = end
+		}
+	}
 	return params
 }
 
-// hasParam checks if a parameter with the given name already exists
-func hasParam(params []*spec.Parameter, name string) bool {
+// hasParam checks if a parameter with the given name and location already
+// exists. The same name may be used in several locations.
+func hasParam(params []*spec.Parameter, name, in string) bool {
 	for _, p := range params {
-		if p.Name == name {
+		if p.Name == name && p.In == in {
 			return true
 		}
 	}
@@ -748,6 +916,8 @@ func convertSchema(s *schema.Schema) *spec.Schema {
 		MaxItems:    s.MaxItems,
 		UniqueItems: s.UniqueItems,
 	}
+	result.ExclusiveMinimum = s.ExclusiveMinimum
+	result.ExclusiveMaximum = s.ExclusiveMaximum
 
 	// AdditionalProperties
 	if s.AdditionalProperties != nil {

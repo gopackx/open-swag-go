@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"mime/multipart"
 	"reflect"
 	"strconv"
 	"strings"
@@ -21,6 +22,8 @@ type Schema struct {
 	Default              interface{}        `json:"default,omitempty"`
 	Minimum              *float64           `json:"minimum,omitempty"`
 	Maximum              *float64           `json:"maximum,omitempty"`
+	ExclusiveMinimum     *float64           `json:"exclusiveMinimum,omitempty"`
+	ExclusiveMaximum     *float64           `json:"exclusiveMaximum,omitempty"`
 	MinLength            *int               `json:"minLength,omitempty"`
 	MaxLength            *int               `json:"maxLength,omitempty"`
 	Pattern              string             `json:"pattern,omitempty"`
@@ -161,10 +164,15 @@ func (r *Registry) register(t reflect.Type, s *Schema) string {
 }
 
 // isComponentType reports whether t is a named struct type that a Registry
-// turns into a component. time.Time is a string, not a component.
+// turns into a component. Structs described as strings are not components.
 func isComponentType(t reflect.Type) bool {
-	return t.Kind() == reflect.Struct && t.Name() != "" && t.PkgPath() != "" &&
-		t != reflect.TypeOf(time.Time{})
+	return t.Kind() == reflect.Struct && t.Name() != "" && t.PkgPath() != "" && !isStringStruct(t)
+}
+
+// isStringStruct reports whether t is a struct type that walk describes as a
+// string instead of an object.
+func isStringStruct(t reflect.Type) bool {
+	return t == reflect.TypeOf(time.Time{}) || t == reflect.TypeOf(multipart.FileHeader{})
 }
 
 // pkgName returns the Go package name of t (the identifier used in source,
@@ -233,10 +241,11 @@ func (w *walker) walk(t reflect.Type) *Schema {
 	}
 
 	// Pointer types: same schema as the element, but nil marshals as JSON
-	// null, so the schema is nullable.
+	// null, so the schema is nullable. An uploaded file is always handled as
+	// a pointer and a multipart form has no null, so it stays non-nullable.
 	if t.Kind() == reflect.Ptr {
 		s := w.walk(t.Elem())
-		s.Nullable = true
+		s.Nullable = derefType(t) != reflect.TypeOf(multipart.FileHeader{})
 		return s
 	}
 
@@ -245,9 +254,14 @@ func (w *walker) walk(t reflect.Type) *Schema {
 		return &Schema{Type: "string", Format: "date-time"}
 	}
 
-	// Handle time.Duration
+	// Handle time.Duration, which encoding/json writes as an integer
 	if t == reflect.TypeOf(time.Duration(0)) {
-		return &Schema{Type: "string", Format: "duration"}
+		return &Schema{Type: "integer", Format: "int64", Description: "Duration in nanoseconds"}
+	}
+
+	// Handle uploaded files
+	if t == reflect.TypeOf(multipart.FileHeader{}) {
+		return &Schema{Type: "string", Format: "binary"}
 	}
 
 	// Handle []byte
@@ -290,7 +304,8 @@ func (w *walker) walk(t reflect.Type) *Schema {
 		if w.reg != nil && isComponentType(t) {
 			return w.ref(t)
 		}
-		return w.fromStruct(t)
+		s, _ := w.fromStruct(t)
+		return s
 	case reflect.Map:
 		return &Schema{
 			Type:                 "object",
@@ -311,19 +326,22 @@ func (w *walker) ref(t reflect.Type) *Schema {
 	if !ok {
 		placeholder := &Schema{}
 		name = w.reg.register(t, placeholder)
-		*placeholder = *w.fromStruct(t)
+		s, _ := w.fromStruct(t)
+		*placeholder = *s
 	}
 	return &Schema{Ref: RefPrefix + name}
 }
 
-func (w *walker) fromStruct(t reflect.Type) *Schema {
+// fromStruct also returns the property names in a stable order, which the
+// Properties map does not keep: direct fields first, then promoted ones.
+func (w *walker) fromStruct(t reflect.Type) (*Schema, []string) {
 	// Cycle guard for inline conversion: a struct that references itself
 	// (directly or via slice/map/pointer) would otherwise recurse forever.
 	// Return an open object schema for the back-edge. With a registry, named
 	// structs never get here twice (they become $refs), so this only fires
 	// without one.
 	if w.visiting[t] {
-		return &Schema{Type: "object", Description: "Recursive reference to " + t.String()}
+		return &Schema{Type: "object", Description: "Recursive reference to " + t.String()}, nil
 	}
 	w.visiting[t] = true
 	defer delete(w.visiting, t)
@@ -333,6 +351,8 @@ func (w *walker) fromStruct(t reflect.Type) *Schema {
 		Properties: make(map[string]*Schema),
 		Required:   []string{},
 	}
+
+	var order []string
 
 	// Properties promoted from embedded structs. Kept separate so that, as in
 	// encoding/json, a field declared directly on the outer struct always
@@ -378,16 +398,16 @@ func (w *walker) fromStruct(t reflect.Type) *Schema {
 		// falls through and becomes a nested property.
 		if field.Anonymous && name == "" {
 			ft := derefType(field.Type)
-			if ft.Kind() == reflect.Struct && ft != reflect.TypeOf(time.Time{}) {
+			if ft.Kind() == reflect.Struct && !isStringStruct(ft) {
 				// Always inline: the properties are flattened into the
 				// parent, so the embedded type itself never becomes a $ref
 				// (its own named-struct fields still do).
-				embedded := w.fromStruct(ft)
-				for k, v := range embedded.Properties {
+				embedded, names := w.fromStruct(ft)
+				for _, k := range names {
 					if _, seen := promoted[k]; !seen {
 						promotedOrder = append(promotedOrder, k)
 					}
-					promoted[k] = v
+					promoted[k] = embedded.Properties[k]
 				}
 				for _, r := range embedded.Required {
 					promotedRequired[r] = true
@@ -416,6 +436,9 @@ func (w *walker) fromStruct(t reflect.Type) *Schema {
 		fieldSchema.Items = bareRef(fieldSchema.Items)
 		fieldSchema.AdditionalProperties = bareRef(fieldSchema.AdditionalProperties)
 
+		if _, seen := schema.Properties[name]; !seen {
+			order = append(order, name)
+		}
 		schema.Properties[name] = fieldSchema
 
 		// Check if required — fields with omitempty should not be required
@@ -430,6 +453,7 @@ func (w *walker) fromStruct(t reflect.Type) *Schema {
 			continue
 		}
 		schema.Properties[k] = promoted[k]
+		order = append(order, k)
 		if promotedRequired[k] {
 			schema.Required = append(schema.Required, k)
 		}
@@ -440,7 +464,7 @@ func (w *walker) fromStruct(t reflect.Type) *Schema {
 		schema.Required = nil
 	}
 
-	return schema
+	return schema, order
 }
 
 // bareRef strips the keywords that field tags may have added next to a $ref

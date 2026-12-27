@@ -162,7 +162,8 @@ func TestNormalizePath(t *testing.T) {
 		"/files/*filepath":   "/files/{filepath}",
 		"/users/{id:[0-9]+}": "/users/{id}",
 		"/a/:b/c/:d":         "/a/{b}/c/{d}",
-		"/static/*":          "/static/*",
+		"/static/*":          "/static/{wildcard}",
+		"/a}/{b}":            "/a}/{b}",
 		"/":                  "/",
 	}
 	for in, want := range cases {
