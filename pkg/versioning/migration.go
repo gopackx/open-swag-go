@@ -48,35 +48,92 @@ func (g *MigrationGenerator) Generate(diff *Diff) *MigrationGuide {
 
 func (g *MigrationGenerator) createMigrationStep(breaking BreakingChange) MigrationStep {
 	step := MigrationStep{
-		Endpoint: breaking.Path,
-		Method:   breaking.Method,
+		Description: breaking.Migration,
+		Endpoint:    breaking.Path,
+		Method:      breaking.Method,
+	}
+	title := func(prefix string) string {
+		return fmt.Sprintf("%s: %s %s", prefix, breaking.Method, breaking.Path)
 	}
 
-	switch {
-	case strings.Contains(breaking.Reason, "removed"):
-		step.Title = fmt.Sprintf("Handle removed endpoint: %s %s", breaking.Method, breaking.Path)
-		step.Description = breaking.Migration
+	kind := breaking.BreakingType
+	if kind == "" {
+		kind = breakingTypeFromReason(breaking.Reason)
+	}
+
+	switch kind {
+	case BreakingEndpointRemoved:
+		step.Title = title("Handle removed endpoint")
 		step.Before = fmt.Sprintf("// Old code using %s %s", breaking.Method, breaking.Path)
 		step.After = "// Remove or replace with alternative endpoint"
 
-	case strings.Contains(breaking.Reason, "required"):
-		step.Title = fmt.Sprintf("Add required field for: %s %s", breaking.Method, breaking.Path)
-		step.Description = breaking.Migration
+	case BreakingRequiredAdded:
+		step.Title = title("Add required field for")
 		step.Before = "// Request without the new required field"
 		step.After = "// Add the new required field to your request"
 
-	case strings.Contains(breaking.Reason, "parameter"):
-		step.Title = fmt.Sprintf("Update parameters for: %s %s", breaking.Method, breaking.Path)
-		step.Description = breaking.Migration
+	case BreakingRequestBodyRequired:
+		step.Title = title("Add required request body for")
+		step.Before = "// Request without a body"
+		step.After = "// Send the required request body"
+
+	case BreakingRequestBodyRemoved:
+		step.Title = title("Handle removed request body")
+		step.Before = "// Request with a body"
+		step.After = "// Request without a body"
+
+	case BreakingParameterRemoved, BreakingParameterRequired:
+		step.Title = title("Update parameters for")
 		step.Before = "// Old parameter usage"
 		step.After = "// Updated parameter usage"
 
+	case BreakingResponseRemoved:
+		step.Title = title("Handle removed response")
+
+	case BreakingResponseBodyRemoved:
+		step.Title = title("Handle removed response body")
+
+	case BreakingResponseFieldRemoved:
+		step.Title = title("Handle removed response field")
+
+	case BreakingTypeChanged:
+		step.Title = title("Update types for")
+
 	default:
-		step.Title = fmt.Sprintf("Update: %s %s", breaking.Method, breaking.Path)
-		step.Description = breaking.Migration
+		step.Title = title("Update")
 	}
 
 	return step
+}
+
+// breakingTypeFromReason classifies a BreakingChange that has no
+// BreakingType, such as one built by hand or stored by an older version.
+func breakingTypeFromReason(reason string) BreakingChangeType {
+	lower := strings.ToLower(reason)
+	isParameter := strings.HasPrefix(lower, "parameter") || strings.HasPrefix(lower, "new required parameter")
+
+	switch {
+	case strings.Contains(lower, "type changed"):
+		return BreakingTypeChanged
+	case isParameter && strings.HasSuffix(lower, "removed"):
+		return BreakingParameterRemoved
+	case isParameter:
+		return BreakingParameterRequired
+	case lower == "request body removed":
+		return BreakingRequestBodyRemoved
+	case lower == "required request body added":
+		return BreakingRequestBodyRequired
+	case strings.HasPrefix(lower, "response code"):
+		return BreakingResponseRemoved
+	case strings.Contains(lower, "removed"):
+		return BreakingEndpointRemoved
+	case strings.Contains(lower, "required"):
+		return BreakingRequiredAdded
+	case strings.Contains(lower, "parameter"):
+		return BreakingParameterRequired
+	default:
+		return ""
+	}
 }
 
 // ToMarkdown converts migration guide to markdown

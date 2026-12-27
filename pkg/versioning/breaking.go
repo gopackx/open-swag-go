@@ -11,6 +11,11 @@ const (
 	BreakingTypeChanged        BreakingChangeType = "type_changed"
 	BreakingRequestBodyRemoved BreakingChangeType = "request_body_removed"
 	BreakingSecurityAdded      BreakingChangeType = "security_added"
+
+	BreakingParameterRequired    BreakingChangeType = "parameter_required"
+	BreakingRequestBodyRequired  BreakingChangeType = "request_body_required"
+	BreakingResponseBodyRemoved  BreakingChangeType = "response_body_removed"
+	BreakingResponseFieldRemoved BreakingChangeType = "response_field_removed"
 )
 
 // BreakingChangeRule defines a rule for detecting breaking changes
@@ -49,6 +54,26 @@ func DefaultBreakingRules() []BreakingChangeRule {
 			Description: "Changing a field type breaks serialization",
 			Severity:    "error",
 		},
+		{
+			Type:        BreakingParameterRequired,
+			Description: "Requiring a parameter breaks clients not sending it",
+			Severity:    "error",
+		},
+		{
+			Type:        BreakingRequestBodyRequired,
+			Description: "Requiring a request body breaks clients not sending it",
+			Severity:    "error",
+		},
+		{
+			Type:        BreakingResponseBodyRemoved,
+			Description: "Removing a response body breaks clients that read it",
+			Severity:    "error",
+		},
+		{
+			Type:        BreakingResponseFieldRemoved,
+			Description: "Removing a response field breaks clients that read it",
+			Severity:    "error",
+		},
 	}
 }
 
@@ -62,6 +87,11 @@ func IsBreaking(changeType BreakingChangeType) bool {
 		BreakingTypeChanged:        true,
 		BreakingRequestBodyRemoved: true,
 		BreakingSecurityAdded:      true,
+
+		BreakingParameterRequired:    true,
+		BreakingRequestBodyRequired:  true,
+		BreakingResponseBodyRemoved:  true,
+		BreakingResponseFieldRemoved: true,
 	}
 	return breakingTypes[changeType]
 }

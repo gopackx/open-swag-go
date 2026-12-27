@@ -130,7 +130,7 @@ hal yang harus beres sebelum library ini layak dipromosikan sebagai v1 stabil.
 | P1 10 validator tags | Selesai | `oneof`, `min/max/len/gte/lte/gt/lt`, format, `dive`, tag `enum` |
 | P2 11 hapus kode mati | Selesai | `pkg/auth`, `pkg/tryit`, `themes.go`, faker/templates, validator/types dihapus; `UseFaker` dihapus; 3 field UIConfig ditandai Deprecated |
 | P2 12 README | Selesai | `Handler` dihapus, snippets dibetulkan, fitur Scalar dijelaskan, API baru didokumentasikan |
-| P2 13 refactor versioning | Terbuka | Hanya `schemaTypeSignature` yang disesuaikan untuk type array 3.1 |
+| P2 13 refactor versioning | Sebagian | `BreakingType` di `Change`/`BreakingChange` menggantikan pencocokan string, response schema dibandingkan, urutan deterministik. `BreakingChangeRule.Check` masih tidak dipakai |
 | P3 14 DocsAuth `?key=` | Terbuka | Misconfig tanpa kredensial kini 500, bukan 401 |
 | P3 15 escape template | Selesai | `html/template`; CustomCSS tetap trusted |
 | P3 16 CORS opsional | Selesai | `UIConfig.SpecCORSOrigin` |

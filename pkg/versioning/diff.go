@@ -24,6 +24,9 @@ type Change struct {
 	Method      string     `json:"method,omitempty"`
 	Description string     `json:"description"`
 	IsBreaking  bool       `json:"isBreaking"`
+
+	// BreakingType classifies a breaking change; empty for other changes.
+	BreakingType BreakingChangeType `json:"breakingType,omitempty"`
 }
 
 // BreakingChange represents a breaking change with migration info
@@ -32,6 +35,10 @@ type BreakingChange struct {
 	Method    string `json:"method"`
 	Reason    string `json:"reason"`
 	Migration string `json:"migration"`
+
+	// BreakingType classifies the change. Migration steps are chosen by it;
+	// when it is empty they fall back to the wording of Reason.
+	BreakingType BreakingChangeType `json:"breakingType,omitempty"`
 }
 
 // Summary of changes between specs
@@ -87,9 +94,9 @@ func (d *Differ) Compare(oldSpec, newSpec map[string]interface{}) (*Diff, error)
 	newPaths := getPaths(newSpec)
 
 	// Find added endpoints
-	for path, methods := range newPaths {
+	for _, path := range sortedKeys(newPaths) {
 		oldMethods, pathExists := oldPaths[path]
-		for method := range methods {
+		for _, method := range sortedKeys(newPaths[path]) {
 			if !pathExists || oldMethods[method] == nil {
 				diff.Changes = append(diff.Changes, Change{
 					Type:        ChangeAdded,
@@ -104,9 +111,9 @@ func (d *Differ) Compare(oldSpec, newSpec map[string]interface{}) (*Diff, error)
 	}
 
 	// Find removed endpoints (breaking!)
-	for path, methods := range oldPaths {
+	for _, path := range sortedKeys(oldPaths) {
 		newMethods, pathExists := newPaths[path]
-		for method := range methods {
+		for _, method := range sortedKeys(oldPaths[path]) {
 			if !pathExists || newMethods[method] == nil {
 				diff.Changes = append(diff.Changes, Change{
 					Type:        ChangeRemoved,
@@ -114,12 +121,16 @@ func (d *Differ) Compare(oldSpec, newSpec map[string]interface{}) (*Diff, error)
 					Method:      method,
 					Description: fmt.Sprintf("Removed endpoint: %s %s", method, path),
 					IsBreaking:  true,
+
+					BreakingType: BreakingEndpointRemoved,
 				})
 				diff.Breaking = append(diff.Breaking, BreakingChange{
 					Path:      path,
 					Method:    method,
 					Reason:    "Endpoint removed",
 					Migration: "Update client code to use alternative endpoint or remove usage",
+
+					BreakingType: BreakingEndpointRemoved,
 				})
 				diff.Summary.RemovedEndpoints++
 				diff.Summary.BreakingChanges++
@@ -128,9 +139,11 @@ func (d *Differ) Compare(oldSpec, newSpec map[string]interface{}) (*Diff, error)
 	}
 
 	// Find modified endpoints
-	for path, oldMethods := range oldPaths {
+	for _, path := range sortedKeys(oldPaths) {
+		oldMethods := oldPaths[path]
 		if newMethods, exists := newPaths[path]; exists {
-			for method, oldOp := range oldMethods {
+			for _, method := range sortedKeys(oldMethods) {
+				oldOp := oldMethods[method]
 				if newOp, methodExists := newMethods[method]; methodExists {
 					changes := d.compareOperations(oldSpec, newSpec, path, method, oldOp, newOp)
 					diff.Changes = append(diff.Changes, changes...)
@@ -143,6 +156,8 @@ func (d *Differ) Compare(oldSpec, newSpec map[string]interface{}) (*Diff, error)
 								Method:    method,
 								Reason:    change.Description,
 								Migration: getMigrationGuide(change),
+
+								BreakingType: change.BreakingType,
 							})
 						}
 					}
@@ -162,126 +177,110 @@ func (d *Differ) Compare(oldSpec, newSpec map[string]interface{}) (*Diff, error)
 // specs are passed so that $refs into components.schemas can be resolved.
 func (d *Differ) compareOperations(oldSpec, newSpec map[string]interface{}, path, method string, oldOp, newOp map[string]interface{}) []Change {
 	changes := []Change{}
+	breaking := func(kind BreakingChangeType, description string) {
+		changes = append(changes, Change{
+			Type:         ChangeModified,
+			Path:         path,
+			Method:       method,
+			Description:  description,
+			IsBreaking:   true,
+			BreakingType: kind,
+		})
+	}
 
 	// Compare request body
-	oldBody := getRequestBody(oldOp)
-	newBody := getRequestBody(newOp)
+	oldBody := getRequestBody(oldSpec, oldOp)
+	newBody := getRequestBody(newSpec, newOp)
 
-	if oldBody != nil && newBody == nil {
-		changes = append(changes, Change{
-			Type:        ChangeModified,
-			Path:        path,
-			Method:      method,
-			Description: "Request body removed",
-			IsBreaking:  true,
-		})
-	} else if oldBody == nil && newBody != nil {
+	switch {
+	case oldBody != nil && newBody == nil:
+		breaking(BreakingRequestBodyRemoved, "Request body removed")
+	case oldBody == nil && newBody != nil:
 		// Adding required body is breaking
-		if isRequired, ok := newBody["required"].(bool); ok && isRequired {
-			changes = append(changes, Change{
-				Type:        ChangeModified,
-				Path:        path,
-				Method:      method,
-				Description: "Required request body added",
-				IsBreaking:  true,
-			})
+		if isRequired(newBody) {
+			breaking(BreakingRequestBodyRequired, "Required request body added")
+		}
+	case oldBody != nil && newBody != nil:
+		if isRequired(newBody) && !isRequired(oldBody) {
+			breaking(BreakingRequestBodyRequired, "Request body is now required")
 		}
 	}
 
-	// Compare required fields in request body
-	oldRequired := getRequiredFields(oldSpec, oldOp)
-	newRequired := getRequiredFields(newSpec, newOp)
-
-	for _, field := range newRequired {
-		if !contains(oldRequired, field) {
-			changes = append(changes, Change{
-				Type:        ChangeModified,
-				Path:        path,
-				Method:      method,
-				Description: fmt.Sprintf("New required field: %s", field),
-				IsBreaking:  true,
-			})
+	// Compare the request body schema. A missing old body counts as empty, so
+	// that the required fields of a new body are listed.
+	oldContent, newContent := getContent(oldBody), getContent(newBody)
+	if oldBody == nil {
+		for _, field := range addedBodyFields(newSpec, newContent) {
+			breaking(BreakingRequiredAdded, fmt.Sprintf("New required field: %s", field))
 		}
 	}
-
-	// Compare field types in the request body — changing the JSON type or
-	// format of an existing field breaks client deserialization. Tagged with
-	// BreakingTypeChanged in the breaking-rule catalog.
-	oldFields := getBodyFieldTypes(oldSpec, oldOp)
-	newFields := getBodyFieldTypes(newSpec, newOp)
-	for name, oldType := range oldFields {
-		if newType, exists := newFields[name]; exists && newType != oldType {
-			changes = append(changes, Change{
-				Type:        ChangeModified,
-				Path:        path,
-				Method:      method,
-				Description: fmt.Sprintf("Field '%s' type changed from %s to %s", name, oldType, newType),
-				IsBreaking:  true,
-			})
-		}
-	}
-
-	// Compare parameter types — same rationale as body fields, but for
-	// path/query/header/cookie params.
-	oldParamTypes := getParamTypes(oldSpec, oldOp)
-	newParamTypes := getParamTypes(newSpec, newOp)
-	for name, oldType := range oldParamTypes {
-		if newType, exists := newParamTypes[name]; exists && newType != oldType {
-			changes = append(changes, Change{
-				Type:        ChangeModified,
-				Path:        path,
-				Method:      method,
-				Description: fmt.Sprintf("Parameter '%s' type changed from %s to %s", name, oldType, newType),
-				IsBreaking:  true,
-			})
-		}
-	}
-
-	// Compare response codes
-	oldResponses := getResponseCodes(oldOp)
-	newResponses := getResponseCodes(newOp)
-
-	for _, code := range oldResponses {
-		if !contains(newResponses, code) {
-			changes = append(changes, Change{
-				Type:        ChangeModified,
-				Path:        path,
-				Method:      method,
-				Description: fmt.Sprintf("Response code %s removed", code),
-				IsBreaking:  true,
-			})
-		}
+	for _, change := range compareContent(oldSpec, newSpec, oldContent, newContent, requestSchema) {
+		breaking(change.kind, change.describe("Request body", requestSchema))
 	}
 
 	// Compare parameters
-	oldParams := getParameters(oldOp)
-	newParams := getParameters(newOp)
+	oldParams := getParameters(oldSpec, oldOp)
+	newParams := getParameters(newSpec, newOp)
+	label := paramLabeler(oldParams, newParams)
 
-	// Check for removed parameters
-	for name := range oldParams {
-		if _, exists := newParams[name]; !exists {
-			changes = append(changes, Change{
-				Type:        ChangeModified,
-				Path:        path,
-				Method:      method,
-				Description: fmt.Sprintf("Parameter '%s' removed", name),
-				IsBreaking:  true,
-			})
+	// Changing a parameter type breaks clients for the same reason as
+	// changing a body field.
+	for _, key := range sortedParamKeys(oldParams) {
+		newParam, exists := newParams[key]
+		if !exists {
+			continue
+		}
+		oldSchema, hadSchema := oldParams[key]["schema"].(map[string]interface{})
+		newSchema, hasSchema := newParam["schema"].(map[string]interface{})
+		if !hadSchema || !hasSchema {
+			continue
+		}
+		oldType := resolvedTypeSignature(oldSpec, oldSchema)
+		newType := resolvedTypeSignature(newSpec, newSchema)
+		if oldType != newType {
+			breaking(BreakingTypeChanged, fmt.Sprintf("Parameter %s type changed from %s to %s",
+				label(key, "'"), typeLabel(oldType), typeLabel(newType)))
 		}
 	}
 
-	// Check for new required parameters
-	for name, param := range newParams {
-		if _, exists := oldParams[name]; !exists {
-			if isParamRequired(param) {
-				changes = append(changes, Change{
-					Type:        ChangeModified,
-					Path:        path,
-					Method:      method,
-					Description: fmt.Sprintf("New required parameter: %s", name),
-					IsBreaking:  true,
-				})
-			}
+	// Compare responses
+	oldResponses := getResponses(oldSpec, oldOp)
+	newResponses := getResponses(newSpec, newOp)
+
+	for _, code := range sortedKeys(oldResponses) {
+		newResponse, exists := newResponses[code]
+		if !exists {
+			breaking(BreakingResponseRemoved, fmt.Sprintf("Response code %s removed", code))
+			continue
+		}
+
+		subject := "Response " + code
+		oldContent, newContent := getContent(oldResponses[code]), getContent(newResponse)
+		if len(oldContent) > 0 && len(newContent) == 0 {
+			breaking(BreakingResponseBodyRemoved, subject+" body removed")
+			continue
+		}
+		for _, change := range compareContent(oldSpec, newSpec, oldContent, newContent, responseSchema) {
+			breaking(change.kind, change.describe(subject, responseSchema))
+		}
+	}
+
+	// Check for removed parameters
+	for _, key := range sortedParamKeys(oldParams) {
+		if _, exists := newParams[key]; !exists {
+			breaking(BreakingParameterRemoved, fmt.Sprintf("Parameter %s removed", label(key, "'")))
+		}
+	}
+
+	// Check for parameters that clients must now send
+	for _, key := range sortedParamKeys(newParams) {
+		if !isRequired(newParams[key]) {
+			continue
+		}
+		if oldParam, exists := oldParams[key]; !exists {
+			breaking(BreakingParameterRequired, fmt.Sprintf("New required parameter: %s", label(key, "")))
+		} else if !isRequired(oldParam) {
+			breaking(BreakingParameterRequired, fmt.Sprintf("Parameter %s is now required", label(key, "'")))
 		}
 	}
 
@@ -336,66 +335,62 @@ func getPaths(spec map[string]interface{}) map[string]map[string]map[string]inte
 	return result
 }
 
-func getRequestBody(op map[string]interface{}) map[string]interface{} {
+func getRequestBody(spec, op map[string]interface{}) map[string]interface{} {
 	if body, ok := op["requestBody"].(map[string]interface{}); ok {
-		return body
+		return resolveComponent(spec, "requestBodies", body)
 	}
 	return nil
 }
 
-// getRequiredFields returns the required property names of the request-body
-// schema, resolving a top-level $ref against spec's components.schemas.
-func getRequiredFields(spec, op map[string]interface{}) []string {
-	var required []string
-
-	body := getRequestBody(op)
-	if body == nil {
-		return required
-	}
-
-	content, ok := body["content"].(map[string]interface{})
-	if !ok {
-		return required
-	}
-
-	for _, mediaType := range content {
-		if mt, ok := mediaType.(map[string]interface{}); ok {
-			if schema, ok := mt["schema"].(map[string]interface{}); ok {
-				schema = resolveSchema(spec, schema)
-				if req, ok := schema["required"].([]interface{}); ok {
-					for _, r := range req {
-						if s, ok := r.(string); ok {
-							required = append(required, s)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	return required
+// getContent returns the media types of a request body or response.
+func getContent(body map[string]interface{}) map[string]interface{} {
+	content, _ := body["content"].(map[string]interface{})
+	return content
 }
 
-func getResponseCodes(op map[string]interface{}) []string {
-	var codes []string
+// addedBodyFields returns the required top-level fields of a body that did
+// not exist before, over all its media types.
+func addedBodyFields(spec, content map[string]interface{}) []string {
+	fields := map[string]bool{}
+	for mediaType := range content {
+		schema := effectiveSchema(spec, mediaTypeSchema(content, mediaType))
+		for _, name := range requiredFields(schema) {
+			fields[name] = true
+		}
+	}
+	return sortedKeys(fields)
+}
+
+func getResponses(spec, op map[string]interface{}) map[string]map[string]interface{} {
+	result := make(map[string]map[string]interface{})
 
 	if responses, ok := op["responses"].(map[string]interface{}); ok {
-		for code := range responses {
-			codes = append(codes, code)
+		for code, r := range responses {
+			response, _ := r.(map[string]interface{})
+			result[code] = resolveComponent(spec, "responses", response)
 		}
 	}
 
-	return codes
+	return result
 }
 
-func getParameters(op map[string]interface{}) map[string]map[string]interface{} {
-	result := make(map[string]map[string]interface{})
+// paramKey identifies a parameter. OpenAPI allows the same name in several
+// locations, e.g. an "id" in both path and query.
+type paramKey struct {
+	name string
+	in   string
+}
+
+func getParameters(spec, op map[string]interface{}) map[paramKey]map[string]interface{} {
+	result := make(map[paramKey]map[string]interface{})
 
 	if params, ok := op["parameters"].([]interface{}); ok {
 		for _, p := range params {
 			if param, ok := p.(map[string]interface{}); ok {
-				if name, ok := param["name"].(string); ok {
-					result[name] = param
+				param = resolveComponent(spec, "parameters", param)
+				if name, ok := param["name"].(string); ok && name != "" {
+					in, _ := param["in"].(string)
+					result[paramKey{name, in}] = param
 				}
 			}
 		}
@@ -404,75 +399,47 @@ func getParameters(op map[string]interface{}) map[string]map[string]interface{} 
 	return result
 }
 
-// getBodyFieldTypes returns a map of request-body property name → "type[/format]".
-// Format is included because changing int32→int64 (same JSON type, different
-// format) still breaks strongly-typed clients. A top-level $ref, and $refs on
-// the properties themselves, are resolved against spec's components.schemas.
-func getBodyFieldTypes(spec, op map[string]interface{}) map[string]string {
-	result := make(map[string]string)
-
-	body := getRequestBody(op)
-	if body == nil {
-		return result
+func sortedParamKeys(params map[paramKey]map[string]interface{}) []paramKey {
+	keys := make([]paramKey, 0, len(params))
+	for key := range params {
+		keys = append(keys, key)
 	}
-	content, ok := body["content"].(map[string]interface{})
-	if !ok {
-		return result
-	}
-	for _, mediaType := range content {
-		mt, ok := mediaType.(map[string]interface{})
-		if !ok {
-			continue
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].name != keys[j].name {
+			return keys[i].name < keys[j].name
 		}
-		schema, ok := mt["schema"].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		schema = resolveSchema(spec, schema)
-		props, ok := schema["properties"].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		for name, p := range props {
-			if pm, ok := p.(map[string]interface{}); ok {
-				result[name] = resolvedTypeSignature(spec, pm)
-			}
-		}
-		// First media type is enough; multiple media types with diverging
-		// schemas would require per-content-type tracking which is out of
-		// scope here.
-		break
-	}
-	return result
+		return keys[i].in < keys[j].in
+	})
+	return keys
 }
 
-// getParamTypes returns a map of parameter name → "type[/format]".
-func getParamTypes(spec, op map[string]interface{}) map[string]string {
-	result := make(map[string]string)
-	params, ok := op["parameters"].([]interface{})
-	if !ok {
-		return result
-	}
-	for _, p := range params {
-		pm, ok := p.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		name, _ := pm["name"].(string)
-		if name == "" {
-			continue
-		}
-		if schema, ok := pm["schema"].(map[string]interface{}); ok {
-			result[name] = resolvedTypeSignature(spec, schema)
+// paramLabeler returns a function that names a parameter in a description,
+// with quote around the name. The location is added only when the name alone
+// is ambiguous.
+func paramLabeler(oldParams, newParams map[paramKey]map[string]interface{}) func(key paramKey, quote string) string {
+	locations := map[string]map[string]bool{}
+	for _, params := range []map[paramKey]map[string]interface{}{oldParams, newParams} {
+		for key := range params {
+			if locations[key.name] == nil {
+				locations[key.name] = map[string]bool{}
+			}
+			locations[key.name][key.in] = true
 		}
 	}
-	return result
+	return func(key paramKey, quote string) string {
+		name := quote + key.name + quote
+		if len(locations[key.name]) > 1 && key.in != "" {
+			return name + " in " + key.in
+		}
+		return name
+	}
 }
 
 // schemaTypeSignature returns "type[/format]" for a schema. OpenAPI 3.1
 // may express a nullable field as a type array such as ["string", "null"];
 // the "null" member is ignored so that merely allowing null (a loosening of
-// the request contract) is not reported as a type change.
+// the request contract) is not reported as a type change. A schema without a
+// type but with properties or items counts as an object or array.
 func schemaTypeSignature(schema map[string]interface{}) string {
 	var t string
 	switch v := schema["type"].(type) {
@@ -487,6 +454,12 @@ func schemaTypeSignature(schema map[string]interface{}) string {
 		}
 		sort.Strings(types)
 		t = strings.Join(types, "|")
+	case nil:
+		if _, ok := schema["properties"]; ok {
+			t = "object"
+		} else if _, ok := schema["items"]; ok {
+			t = "array"
+		}
 	}
 	f, _ := schema["format"].(string)
 	if f != "" {
@@ -495,43 +468,52 @@ func schemaTypeSignature(schema map[string]interface{}) string {
 	return t
 }
 
-// componentRefPrefix is the only $ref form the differ resolves: a local
-// pointer to a schema component.
-const componentRefPrefix = "#/components/schemas/"
+// componentsRefPrefix is the only $ref form the differ resolves: a local
+// pointer to a component.
+const componentsRefPrefix = "#/components/"
 
-// maxRefDepth bounds how many chained $refs resolveSchema follows, so a
-// malformed spec with a ref cycle cannot loop forever.
+// maxRefDepth bounds how many chained $refs are followed, so a malformed
+// spec with a ref cycle cannot loop forever.
 const maxRefDepth = 8
 
-// resolveSchema follows "#/components/schemas/<Name>" $refs in spec until it
-// reaches a schema without one. A $ref that cannot be resolved (external,
-// unknown name, too deep) is returned as is.
-func resolveSchema(spec, schema map[string]interface{}) map[string]interface{} {
+// resolveComponent follows "#/components/<kind>/<Name>" $refs in spec until
+// it reaches an object without one. A $ref that cannot be resolved
+// (external, unknown name, too deep) is returned as is.
+func resolveComponent(spec map[string]interface{}, kind string, obj map[string]interface{}) map[string]interface{} {
 	for i := 0; i < maxRefDepth; i++ {
-		ref, ok := schema["$ref"].(string)
+		ref, ok := obj["$ref"].(string)
 		if !ok {
-			return schema
+			return obj
 		}
-		target := componentSchema(spec, ref)
+		target := lookupComponent(spec, kind, ref)
 		if target == nil {
-			return schema
+			return obj
 		}
-		schema = target
+		obj = target
 	}
-	return schema
+	return obj
 }
 
-// componentSchema returns the components.schemas entry a local $ref points
+// lookupComponent returns the components.<kind> entry a local $ref points
 // to, or nil.
-func componentSchema(spec map[string]interface{}, ref string) map[string]interface{} {
-	name, ok := strings.CutPrefix(ref, componentRefPrefix)
+func lookupComponent(spec map[string]interface{}, kind, ref string) map[string]interface{} {
+	name, ok := strings.CutPrefix(ref, componentsRefPrefix+kind+"/")
 	if !ok || name == "" {
 		return nil
 	}
 	components, _ := spec["components"].(map[string]interface{})
-	schemas, _ := components["schemas"].(map[string]interface{})
-	target, _ := schemas[name].(map[string]interface{})
+	entries, _ := components[kind].(map[string]interface{})
+	target, _ := entries[name].(map[string]interface{})
 	return target
+}
+
+// effectiveSchema returns the schema that describes the non-null values of
+// schema: it unwraps a nullable union and then follows $refs.
+func effectiveSchema(spec, schema map[string]interface{}) map[string]interface{} {
+	if branch := nonNullBranch(schema); branch != nil {
+		schema = branch
+	}
+	return resolveComponent(spec, "schemas", schema)
 }
 
 // resolvedTypeSignature is schemaTypeSignature for a schema that may be a
@@ -541,10 +523,7 @@ func componentSchema(spec map[string]interface{}, ref string) map[string]interfa
 // component and an inline ["object", "null"] both give "object". A $ref
 // that cannot be resolved yields "$ref:<ref>".
 func resolvedTypeSignature(spec, schema map[string]interface{}) string {
-	if branch := nonNullBranch(schema); branch != nil {
-		schema = branch
-	}
-	schema = resolveSchema(spec, schema)
+	schema = effectiveSchema(spec, schema)
 	if ref, ok := schema["$ref"].(string); ok {
 		return "$ref:" + ref
 	}
@@ -581,11 +560,10 @@ func nonNullBranch(schema map[string]interface{}) map[string]interface{} {
 	return nil
 }
 
-func isParamRequired(param map[string]interface{}) bool {
-	if required, ok := param["required"].(bool); ok {
-		return required
-	}
-	return false
+// isRequired reads the "required" flag of a parameter or request body.
+func isRequired(obj map[string]interface{}) bool {
+	required, _ := obj["required"].(bool)
+	return required
 }
 
 func contains(slice []string, item string) bool {
@@ -598,25 +576,24 @@ func contains(slice []string, item string) bool {
 }
 
 func getMigrationGuide(change Change) string {
-	desc := change.Description
-	switch {
-	case desc == "Request body removed":
+	switch change.BreakingType {
+	case BreakingRequestBodyRemoved:
 		return "Remove request body from client calls"
-	case desc == "Required request body added":
+	case BreakingRequestBodyRequired:
 		return "Add required request body to client calls"
-	case strings.HasPrefix(desc, "New required field"):
+	case BreakingRequiredAdded:
 		return "Add the new required field to request payload"
-	case strings.HasPrefix(desc, "Response code"):
+	case BreakingResponseRemoved:
 		return "Update client to handle the removed response code"
-	case strings.HasPrefix(desc, "New required parameter"):
+	case BreakingResponseBodyRemoved:
+		return "Update client to stop reading the response body"
+	case BreakingResponseFieldRemoved:
+		return "Update client to stop reading the removed response field"
+	case BreakingParameterRequired:
 		return "Add the new required parameter to client calls"
-	case strings.HasPrefix(desc, "Parameter"):
-		// Either "Parameter 'x' removed" or "Parameter 'x' type changed from..."
-		if strings.Contains(desc, "type changed") {
-			return "Update client field type to match the new schema (regenerate types if you use code generation)"
-		}
+	case BreakingParameterRemoved:
 		return "Update client to remove usage of the deleted parameter"
-	case strings.HasPrefix(desc, "Field"):
+	case BreakingTypeChanged:
 		return "Update client field type to match the new schema (regenerate types if you use code generation)"
 	default:
 		return "Review the change and update client code accordingly"
