@@ -40,12 +40,11 @@ func paramByName(t *testing.T, op map[string]interface{}, name string) map[strin
 	return nil
 }
 
-func TestMultipleSecurityNamesAreAllEmitted(t *testing.T) {
+func TestMultipleSecurityNamesAreAllRequired(t *testing.T) {
 	docs := newDocs(Endpoint{Method: "GET", Path: "/me", Security: []string{SecurityBearerAuth, SecurityCookieAuth}})
 	got := operation(t, buildSpecMap(t, docs), "/me", "get")["security"]
 	want := []interface{}{
-		map[string]interface{}{"bearerAuth": []interface{}{}},
-		map[string]interface{}{"cookieAuth": []interface{}{}},
+		map[string]interface{}{"bearerAuth": []interface{}{}, "cookieAuth": []interface{}{}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("security = %v, want %v", got, want)

@@ -378,8 +378,8 @@ These are the issues real users hit on the first integration:
 
 16. **Bugs in v1.4.0 and earlier.** On Fiber, `Mount` redirects `/docs/` to
     itself unless `fiber.Config{StrictRouting: true}` is set. An endpoint with
-    several `Security` names keeps only the last one (listing several means any
-    one is enough). `time.Duration` body fields are described as strings
+    several `Security` names keeps only the last one (listing several means all
+    are required). `time.Duration` body fields are described as strings
     although `encoding/json` writes integer nanoseconds, and
     `*multipart.FileHeader` as an object instead of a `binary` string. The
     version differ misses parameters and bodies that become required, and all

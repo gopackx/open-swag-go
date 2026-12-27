@@ -237,7 +237,18 @@ openswag.CookieAuth("sessionAuth", "session_id")
 ```
 
 An endpoint that lists several names, such as
-`Security: []string{"bearerAuth", "sessionAuth"}`, accepts any one of them.
+`Security: []string{"bearerAuth", "apiKey"}`, requires all of them. To accept any
+one of several schemes, set the operation's `Security` in `Config.PostBuild`:
+
+```go
+PostBuild: func(s *spec.OpenAPI) {
+    s.Paths["/users"].Get.Security = []spec.SecurityRequirement{
+        {"bearerAuth": {}},
+        {"sessionAuth": {}},
+    }
+},
+```
+
 `Validate` reports a name that is neither predefined (`openswag.SecurityBearerAuth`,
 ...), nor in `Auth.Schemes`, nor added to the spec by `Config.PostBuild`.
 

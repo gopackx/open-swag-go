@@ -52,8 +52,8 @@ type Endpoint struct {
 	PathParams  interface{} // Struct with path parameters
 	RequestBody *RequestBody
 	Responses   Responses
-	// Security lists security scheme names. Satisfying any one of them is
-	// enough.
+	// Security lists security scheme names. A client must satisfy all of
+	// them.
 	Security   []string
 	Deprecated bool
 	// Extensions are operation-level specification extensions. Only keys
@@ -665,12 +665,15 @@ func (d *Docs) buildOperation(ep Endpoint, reg *schema.Registry) *spec.Operation
 		op.AddResponse(intToString(code), r)
 	}
 
-	// Build security: one requirement per name, so any one of them suffices
-	var security []spec.SecurityRequirement
-	for _, secName := range ep.Security {
-		security = append(security, spec.SecurityRequirement{secName: {}})
+	// Build security: all names go into one requirement, which means that all
+	// of them must be satisfied (separate requirements would be alternatives)
+	if len(ep.Security) > 0 {
+		requirement := make(spec.SecurityRequirement, len(ep.Security))
+		for _, secName := range ep.Security {
+			requirement[secName] = []string{}
+		}
+		op.WithSecurity(requirement)
 	}
-	op.WithSecurity(security...)
 
 	op.Extensions = copyExtensions(ep.Extensions)
 
